@@ -111,8 +111,16 @@ export default class TydomClient extends EventEmitter<TydomClientEvents> {
     return `${nextUniqueId}`;
   }
   public async connect(): Promise<WebSocket> {
-    const { username, password, hostname, userAgent, keepAlive, closeOnExit, keepAliveInterval } =
-      this.config;
+    const {
+      username,
+      password,
+      hostname,
+      userAgent,
+      keepAlive,
+      closeOnExit,
+      keepAliveInterval,
+      requestTimeout,
+    } = this.config;
     const isRemote = hostname === "mediation.tydom.com";
     // Http Login
     const { uri, realm, nonce, qop } = await this.client.login();
@@ -123,11 +131,16 @@ export default class TydomClient extends EventEmitter<TydomClientEvents> {
     // WebSocket
     const websocketOptions: WebSocket.ClientOptions = {
       headers: { "User-Agent": userAgent, Authorization: authHeader },
+      // Without it an upgrade the server never answers leaves this promise
+      // pending for good, and with it the reconnection loop waiting on it.
+      handshakeTimeout: Math.max(requestTimeout, 10 * 1000),
     };
     return new Promise((resolve, reject) => {
       debug(`Attempting to open new socket for hostname=${chalkString(hostname)}`);
       const socket = new WebSocket(`wss://${hostname}${uri}`, websocketOptions);
+      let opened = false;
       socket.on("open", () => {
+        opened = true;
         debug(`Tydom socket opened for hostname=${chalkString(hostname)}`);
         this.socket = socket;
         if (keepAlive) {
@@ -208,6 +221,13 @@ export default class TydomClient extends EventEmitter<TydomClientEvents> {
       });
       socket.on("close", () => {
         debug(`Tydom socket closed for hostname=${chalkString(hostname)}`);
+        // A socket that never opened is a failed connect(): `ws` follows the
+        // error with a close, and the rejection already reaches the caller (or
+        // the reconnection loop, which reschedules itself). Reconnecting from
+        // here as well started a second loop on every failed handshake.
+        if (!opened) {
+          return;
+        }
         // Reject all pending requests to prevent hanging promises
         for (const [_requestId, handler] of this.pool) {
           if (handler.timeout) {
@@ -247,48 +267,47 @@ export default class TydomClient extends EventEmitter<TydomClientEvents> {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = undefined;
     }
-    setImmediate(() => {
-      this.attemptCount += 1;
-      const actualReconnectTimeout = Math.max(
-        1000,
-        calculateDelay({ attemptCount: this.attemptCount }),
-      );
+    this.attemptCount += 1;
+    const actualReconnectTimeout = Math.max(
+      1000,
+      calculateDelay({ attemptCount: this.attemptCount }),
+    );
+    debug(
+      `Configuring socket reconnection timeout of ~${chalkNumber(Math.round(actualReconnectTimeout / 1000))}s`,
+    );
+    this.reconnectTimeout = setTimeout(() => {
       debug(
-        `Configuring socket reconnection timeout of ~${chalkNumber(Math.round(actualReconnectTimeout / 1000))}s`,
+        `About to attempt to reconnect to hostname=${chalkString(hostname)} for the ${chalkNumber(
+          this.attemptCount,
+        )}-th time ...`,
       );
-      this.reconnectTimeout = setTimeout(() => {
-        debug(
-          `About to attempt to reconnect to hostname=${chalkString(hostname)} for the ${chalkNumber(
-            this.attemptCount,
-          )}-th time ...`,
-        );
-        void (async () => {
-          try {
-            await this.connect();
-            // Only start the success timeout after connect() actually resolves
-            this.retrySuccessTimeout = setTimeout(() => {
-              if (this.socket?.readyState === WebSocket.OPEN) {
-                debug(
-                  `Reconnection to hostname=${chalkString(hostname)} for the ${chalkNumber(
-                    this.attemptCount,
-                  )}-th time was successful (> 60s), will reset \`attemptCount\``,
-                );
-                this.attemptCount = 0;
-              }
-            }, 60 * 1000);
-          } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            debug(
-              `Failed attempt to reconnect to hostname=${chalkString(hostname)} with err=${chalkString(
-                message,
-              )} for the ${chalkNumber(this.attemptCount)}-th time!`,
-            );
-            // Re-schedule reconnect — no socket was created so no close event will fire
-            this.scheduleReconnect();
-          }
-        })();
-      }, actualReconnectTimeout);
-    });
+      void (async () => {
+        try {
+          await this.connect();
+          // Only start the success timeout after connect() actually resolves
+          this.retrySuccessTimeout = setTimeout(() => {
+            if (this.socket?.readyState === WebSocket.OPEN) {
+              debug(
+                `Reconnection to hostname=${chalkString(hostname)} for the ${chalkNumber(
+                  this.attemptCount,
+                )}-th time was successful (> 60s), will reset \`attemptCount\``,
+              );
+              this.attemptCount = 0;
+            }
+          }, 60 * 1000);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          debug(
+            `Failed attempt to reconnect to hostname=${chalkString(hostname)} with err=${chalkString(
+              message,
+            )} for the ${chalkNumber(this.attemptCount)}-th time!`,
+          );
+          // Re-schedule from here: the close handler of a socket that never opened
+          // leaves the failure to us.
+          this.scheduleReconnect();
+        }
+      })();
+    }, actualReconnectTimeout);
   }
   public close(): void {
     if (this.keepAliveInterval) {
